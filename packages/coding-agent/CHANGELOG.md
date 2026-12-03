@@ -2,8 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- String extension flags accept `choices` for CLI-level validation.
+
 ### Fixed
 
+- Boolean extension flags preserve the following prompt and honor explicit `=false`.
 - Built-in summaries retain user corrections, bounded tool-result excerpts, recovery references for saved sessions, and per-call usage. Summary requests run provider hooks.
 
 ## [1.8.0] - 2026-12-03
