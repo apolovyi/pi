@@ -161,7 +161,7 @@ describe("OpenAI Responses reasoning removals", () => {
 		).result();
 
 		expect(result.stopReason, result.errorMessage).toBe("stop");
-		expect(result.diagnostics).toEqual([
+		expect(result.diagnostics?.filter(({ type }) => type === "openai_input_transformations")).toEqual([
 			{
 				type: "openai_input_transformations",
 				timestamp: expect.any(Number),

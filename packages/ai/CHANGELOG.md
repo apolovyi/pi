@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Preserve managed Codex request identity, routing, timing, and session/thread metadata. Reconnect cached WebSockets when handshake inputs change.
+- Estimate Codex API costs using the final post-hook request tier and recognize `fast` as a `priority` alias. OpenAI Responses diagnostics record the request, response, and applied pricing tiers separately.
+
 ## [1.8.0] - 2026-12-03
 
 ### Breaking Changes

@@ -107,10 +107,19 @@ function buildSSEPayload({
 	status,
 	includeDone = false,
 	endTurn,
+	serviceTier,
+	usage = { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } },
 }: {
 	status: "completed" | "incomplete";
 	includeDone?: boolean;
 	endTurn?: boolean;
+	serviceTier?: string;
+	usage?: {
+		input_tokens: number;
+		output_tokens: number;
+		total_tokens: number;
+		input_tokens_details: { cached_tokens: number };
+	};
 }): string {
 	const terminalType = status === "incomplete" ? "response.incomplete" : "response.completed";
 	const events = [
@@ -136,12 +145,8 @@ function buildSSEPayload({
 				status,
 				end_turn: endTurn,
 				incomplete_details: status === "incomplete" ? { reason: "max_output_tokens" } : null,
-				usage: {
-					input_tokens: 5,
-					output_tokens: 3,
-					total_tokens: 8,
-					input_tokens_details: { cached_tokens: 0 },
-				},
+				service_tier: serviceTier,
+				usage,
 			},
 		})}`,
 	];
@@ -216,8 +221,12 @@ describe("openai-codex streaming", () => {
 				expect(headers?.get("Authorization")).toBe(`Bearer ${token}`);
 				expect(headers?.get("chatgpt-account-id")).toBe("acc_test");
 				expect(headers?.get("OpenAI-Beta")).toBe("responses=experimental");
-				expect(headers?.get("originator")).toBe("pi");
-				expect(headers?.get("User-Agent")).toBe(formatUserAgent());
+				expect(headers?.get("originator")).toBe("codex_cli_rs");
+				expect(headers?.get("version")).toBe("0.170.0");
+				expect(headers?.get("User-Agent")).toBe(
+					formatUserAgent({ version: "0.170.0" }).replace(/^pi\//, "codex_cli_rs/"),
+				);
+				expect(headers?.has("x-codex-client-version-override")).toBe(false);
 				expect(headers?.get("accept")).toBe("text/event-stream");
 				expect(headers?.has("x-api-key")).toBe(false);
 				return new Response(stream, {
@@ -258,6 +267,7 @@ describe("openai-codex streaming", () => {
 				providerEventModels.push(eventModel);
 			},
 		});
+		let completedMessage: AssistantMessage | undefined;
 		let sawTextDelta = false;
 		let sawDone = false;
 
@@ -267,6 +277,7 @@ describe("openai-codex streaming", () => {
 			}
 			if (event.type === "done") {
 				sawDone = true;
+				completedMessage = event.message;
 				expect(event.message.content.find((c) => c.type === "text")?.text).toBe("Hello");
 			}
 		}
@@ -281,6 +292,108 @@ describe("openai-codex streaming", () => {
 			"response.completed",
 		]);
 		expect(providerEventModels).toEqual([model, model, model, model, model]);
+		expect(completedMessage?.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				clientOriginator: "codex_cli_rs",
+				clientVersion: "0.170.0",
+				clientVersionSource: "default",
+				configuredTransport: "sse",
+				actualTransport: "sse",
+				fallbackToSse: false,
+				websocketAttempts: 0,
+				sseAttempts: 1,
+				responseStatus: 200,
+				requestBytes: expect.any(Number),
+				durationMs: expect.any(Number),
+			}),
+		});
+	});
+
+	it.each([
+		[undefined, formatUserAgent({ version: "0.154.0" }).replace(/^pi\//, "codex_cli_rs/")],
+		[
+			{ userAgent: "detailed", version: "1.4.0" },
+			formatUserAgent({ version: "0.154.0" }).replace(/^pi\//, "codex_cli_rs/"),
+		],
+		[{ userAgent: "short" }, "pi"],
+		[{ userAgent: { custom: "synthetic-client/1" } }, "synthetic-client/1"],
+	] as const)("validates the configured Codex version while preserving identity %j", async (identity, userAgent) => {
+		const token = mockToken();
+		const sse = buildSSEPayload({ status: "completed" });
+		let requestHeaders: Headers | undefined;
+		const fetchMock = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+			requestHeaders = init?.headers instanceof Headers ? init.headers : undefined;
+			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		});
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-6-astra",
+			name: "GPT-6 Astra",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 240000,
+			maxTokens: 128000,
+			headers: { "x-codex-client-version-override": "0.154.0" },
+		};
+		const context = normalizeContext({
+			systemPrompt: "You are a helpful assistant.",
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: token,
+			transport: "sse",
+			fetch: fetchMock,
+			identity,
+		}).result();
+
+		expect(requestHeaders?.get("version")).toBe("0.154.0");
+		expect(requestHeaders?.get("User-Agent")).toBe(userAgent);
+		expect(requestHeaders?.has("x-codex-client-version-override")).toBe(false);
+		expect(result.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				clientVersion: "0.154.0",
+				clientVersionSource: "configured",
+			}),
+		});
+	});
+
+	it("rejects an invalid configured Codex client version before transport", async () => {
+		const fetchMock = vi.fn();
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-6-astra",
+			name: "GPT-6 Astra",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 240000,
+			maxTokens: 128000,
+			headers: { "x-codex-client-version-override": "latest" },
+		};
+		const context = normalizeContext({
+			systemPrompt: "You are a helpful assistant.",
+			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		});
+
+		const result = await streamOpenAICodexResponses(model, context, {
+			apiKey: mockToken(),
+			transport: "sse",
+			fetch: fetchMock,
+		}).result();
+
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toBe("Invalid OpenAI Codex client version: latest");
+		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	// Regression test for https://github.com/earendil-works/pi/issues/9047
@@ -544,6 +657,16 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("Codex SSE response headers timed out after 10ms");
+		expect(result.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				clientOriginator: "codex_cli_rs",
+				clientVersion: "0.170.0",
+				actualTransport: "sse",
+				sseAttempts: 1,
+			}),
+		});
 	});
 
 	it("aborts SSE body reads after response headers arrive", async () => {
@@ -939,14 +1062,14 @@ describe("openai-codex streaming", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 400000,
 			maxTokens: 128000,
-			headers: { originator: "my-app" },
+			headers: { originator: "my-app", "x-codex-client-version-override": "0.154.0" },
 		};
 		const context = normalizeContext({
 			systemPrompt: "You are a helpful assistant.",
 			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
 		});
 
-		await streamOpenAICodexResponses(model, context, {
+		const result = await streamOpenAICodexResponses(model, context, {
 			apiKey: token,
 			transport: "sse",
 			headers: { "user-agent": "my-app/1.0", Authorization: "Bearer ignored" },
@@ -955,6 +1078,17 @@ describe("openai-codex streaming", () => {
 		expect(capturedHeaders?.get("originator")).toBe("my-app");
 		expect(capturedHeaders?.get("User-Agent")).toBe("my-app/1.0");
 		expect(capturedHeaders?.get("Authorization")).toBe(`Bearer ${token}`);
+		expect(capturedHeaders?.get("version")).toBe("0.154.0");
+		expect(capturedHeaders?.has("x-codex-client-version-override")).toBe(false);
+		expect(result.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				clientOriginator: "my-app",
+				clientVersion: "0.154.0",
+				clientVersionSource: "configured",
+			}),
+		});
 	});
 
 	it("preserves gpt-5.5 xhigh reasoning effort from simple options", async () => {
@@ -1375,101 +1509,59 @@ describe("openai-codex streaming", () => {
 	});
 
 	it.each([
-		["gpt-5.1-codex", "flex", 0.5],
-		["gpt-5.1-codex", "priority", 2],
-		["gpt-5.5", "flex", 0.5],
-		["gpt-5.5", "priority", 2.5],
+		["gpt-5.1-codex", "flex", "default", 0.5],
+		["gpt-5.1-codex", "priority", "default", 2],
+		["gpt-5.5", "flex", "default", 0.5],
+		["gpt-5.5", "priority", "default", 2.5],
+		["gpt-5.5", "priority", "fast", 2.5],
+		["gpt-6.1-sol", "priority", "fast", 2],
+		["gpt-6.1-sol", "default", "fast", 2],
+		["gpt-6.1-sol", "fast", "default", 2],
+		["gpt-6.1-sol", "priority", "flex", 0.5],
+		["gpt-6.1-sol", "priority", undefined, 2],
+		["gpt-6.1-sol", "default", undefined, 1],
 	] as const)(
-		"uses the client-sent %s service tier for %s when Codex echoes default",
-		async (modelId, serviceTier, multiplier) => {
-			const tempDir = mkdtempSync(join(tmpdir(), "pi-codex-stream-"));
-			process.env.PI_CODING_AGENT_DIR = tempDir;
-			const token = mockToken();
-			const sse = `${[
-				`data: ${JSON.stringify({
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-				})}`,
-				`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-				`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-				`data: ${JSON.stringify({
-					type: "response.output_item.done",
-					item: {
-						type: "message",
-						id: "msg_1",
-						role: "assistant",
-						status: "completed",
-						content: [{ type: "output_text", text: "Hello" }],
-					},
-				})}`,
-				`data: ${JSON.stringify({
-					type: "response.completed",
-					response: {
-						status: "completed",
-						service_tier: "default",
-						usage: {
-							input_tokens: 1000000,
-							output_tokens: 1000000,
-							total_tokens: 2000000,
-							input_tokens_details: { cached_tokens: 0 },
-						},
-					},
-				})}`,
-			].join("\n\n")}\n\n`;
-
-			const encoder = new TextEncoder();
-			const stream = new ReadableStream<Uint8Array>({
-				start(controller) {
-					controller.enqueue(encoder.encode(sse));
-					controller.close();
-				},
-			});
-
-			const fetchMock = vi.fn(async (input: string | URL) => {
-				const url = typeof input === "string" ? input : input.toString();
-				if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-					return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-				}
-				if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-					return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-				}
-				if (url === "https://chatgpt.com/backend-api/codex/responses") {
-					return new Response(stream, {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					});
-				}
-				return new Response("not found", { status: 404 });
-			});
-			vi.stubGlobal("fetch", fetchMock);
-
+		"prices %s input, output, and cache with requested %s and returned %s tiers",
+		async (modelId, serviceTier, responseTier, multiplier) => {
 			const model: Model<"openai-codex-responses"> = {
 				id: modelId,
-				name: modelId === "gpt-5.5" ? "GPT-5.5" : "GPT-5.1 Codex",
+				name: modelId,
 				api: "openai-codex-responses",
 				provider: "openai-codex",
 				baseUrl: "https://chatgpt.com/backend-api",
 				reasoning: true,
 				input: ["text"],
-				cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+				cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
 				contextWindow: 400000,
 				maxTokens: 128000,
 			};
-
 			const context = normalizeContext({
-				systemPrompt: "You are a helpful assistant.",
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+				systemPrompt: "Synthetic pricing probe",
+				messages: [{ role: "user", content: "Synthetic request", timestamp: 0 }],
 			});
-
+			const sse = buildSSEPayload({
+				status: "completed",
+				serviceTier: responseTier,
+				usage: {
+					input_tokens: 2000000,
+					output_tokens: 1000000,
+					total_tokens: 3000000,
+					input_tokens_details: { cached_tokens: 1000000 },
+				},
+			});
 			const result = await streamOpenAICodexResponses(model, context, {
-				apiKey: token,
+				apiKey: mockToken(),
 				serviceTier,
 				transport: "sse",
+				fetch: async () => new Response(sse, { headers: { "content-type": "text/event-stream" } }),
 			}).result();
-
+			expect(result.stopReason).toBe("stop");
+			expect(result.usage.input).toBe(1000000);
+			expect(result.usage.cacheRead).toBe(1000000);
 			expect(result.usage.cost.input).toBe(1 * multiplier);
 			expect(result.usage.cost.output).toBe(2 * multiplier);
-			expect(result.usage.cost.total).toBe(3 * multiplier);
+			expect(result.usage.cost.cacheRead).toBe(0.5 * multiplier);
+			expect(result.usage.cost.total).toBe(3.5 * multiplier);
 		},
 	);
 
@@ -1667,6 +1759,7 @@ describe("openai-codex streaming", () => {
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 			contextWindow: 400000,
 			maxTokens: 128000,
+			headers: { "x-codex-client-version-override": "0.154.0" },
 		};
 		const context = normalizeContext({
 			systemPrompt: "You are a helpful assistant.",
@@ -1696,11 +1789,88 @@ describe("openai-codex streaming", () => {
 		expect(capturedWebSocketHeaders?.["session-id"]).toBe("session-auto");
 		expect(capturedWebSocketHeaders?.session_id).toBeUndefined();
 		expect(capturedWebSocketHeaders?.["x-client-request-id"]).toBe("session-auto");
+		expect(capturedWebSocketHeaders?.originator).toBe("codex_cli_rs");
+		expect(capturedWebSocketHeaders?.version).toBe("0.154.0");
+		expect(capturedWebSocketHeaders?.["user-agent"]).toBe(
+			formatUserAgent({ version: "0.154.0" }).replace(/^pi\//, "codex_cli_rs/"),
+		);
+		expect(capturedWebSocketHeaders?.["x-codex-client-version-override"]).toBeUndefined();
+		expect(result.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				clientOriginator: "codex_cli_rs",
+				clientVersion: "0.154.0",
+				clientVersionSource: "configured",
+				configuredTransport: "auto",
+				actualTransport: "websocket",
+				fallbackToSse: false,
+				websocketAttempts: 1,
+				sseAttempts: 0,
+			}),
+		});
 		expect(global.fetch).not.toHaveBeenCalled();
 		expect(getOpenAICodexWebSocketDebugStats("session-auto")).toMatchObject({
 			cachedContextRequests: 1,
 			fullContextRequests: 1,
 		});
+	});
+
+	it("reports initial and cached WebSocket fallbacks without flagging explicit SSE", async () => {
+		let websocketAttempts = 0;
+		class UnavailableWebSocket {
+			constructor() {
+				websocketAttempts++;
+				throw new Error("Synthetic WebSocket connection failure");
+			}
+		}
+		vi.stubGlobal("WebSocket", UnavailableWebSocket);
+		const fetchMock = vi.fn(
+			async () =>
+				new Response(buildSSEPayload({ status: "completed" }), {
+					status: 200,
+					headers: { "content-type": "text/event-stream" },
+				}),
+		);
+		const model: Model<"openai-codex-responses"> = {
+			id: "gpt-5.1-codex",
+			name: "GPT-5.1 Codex",
+			api: "openai-codex-responses",
+			provider: "openai-codex",
+			baseUrl: "https://chatgpt.com/backend-api",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+		};
+		const context = normalizeContext({ messages: [] });
+		for (const [transport, attempts, fallback] of [
+			["auto", 1, true],
+			["auto", 0, true],
+			["sse", 0, false],
+		] as const) {
+			const result = await streamOpenAICodexResponses(model, context, {
+				apiKey: mockToken(),
+				sessionId: "synthetic-fallback-session",
+				transport,
+				fetch: fetchMock,
+			}).result();
+			expect(result.stopReason).toBe("stop");
+			expect(result.diagnostics).toContainEqual({
+				type: "openai_codex_request",
+				timestamp: expect.any(Number),
+				details: expect.objectContaining({
+					configuredTransport: transport,
+					actualTransport: "sse",
+					fallbackToSse: fallback,
+					websocketAttempts: attempts,
+					sseAttempts: 1,
+				}),
+			});
+		}
+		expect(websocketAttempts).toBe(1);
+		expect(fetchMock).toHaveBeenCalledTimes(3);
 	});
 
 	it("scopes cached websockets to the authenticated account", async () => {
@@ -3056,6 +3226,15 @@ describe("openai-codex streaming", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toBe("Server requested 2s retry delay (max: 1s)");
+		expect(result.diagnostics).toContainEqual({
+			type: "openai_codex_request",
+			timestamp: expect.any(Number),
+			details: expect.objectContaining({
+				actualTransport: "sse",
+				sseAttempts: 1,
+				responseStatus: status,
+			}),
+		});
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
