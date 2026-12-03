@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Close loopback OAuth response connections explicitly so a client does not reuse one for a later sign-in on the same port.
 - Preserve managed Codex request identity, routing, timing, and session/thread metadata. Reconnect cached WebSockets when handshake inputs change.
 - Estimate Codex API costs using the final post-hook request tier and recognize `fast` as a `priority` alias. OpenAI Responses diagnostics record the request, response, and applied pricing tiers separately.
 
