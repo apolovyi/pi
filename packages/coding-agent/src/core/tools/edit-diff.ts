@@ -405,6 +405,26 @@ export function applyEditsToNormalizedContent(
 	return { baseContent, newContent, replacements };
 }
 
+export interface EditedFileResult extends AppliedEditsResult {
+	/** The text the edit tool writes */
+	fileContent: string;
+}
+
+/**
+ * Apply edits to a file's text as the edit tool does. Matching ignores a leading BOM and line endings;
+ * the result keeps the BOM, and untouched lines keep their line endings. Throws the tool's error when
+ * it would reject the edits.
+ */
+export function applyEditsToFileContent(rawContent: string, edits: Edit[], path: string): EditedFileResult {
+	const { bom, text: content } = splitBom(rawContent);
+	const normalizedContent = normalizeToLF(content);
+	const applied = applyEditsToNormalizedContent(normalizedContent, edits, path);
+	// Without any CR the original is the normalized text, and the normalized result is already final.
+	const spliced =
+		content === normalizedContent ? applied.newContent : applyReplacementsToOriginal(content, applied.replacements);
+	return { ...applied, fileContent: bom + spliced };
+}
+
 /** Generate a standard unified patch. */
 export function generateUnifiedPatch(path: string, oldContent: string, newContent: string, contextLines = 4): string {
 	return Diff.createTwoFilesPatch(path, path, oldContent, newContent, undefined, undefined, {

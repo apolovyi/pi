@@ -5,6 +5,7 @@
 ### Added
 
 - String extension flags accept `choices` for CLI-level validation.
+- Exported `applyEditsToFileContent` so extensions can check the exact text the edit tool would write.
 
 ### Fixed
 

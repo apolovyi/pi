@@ -15,6 +15,7 @@ import {
 } from "../src/core/tools/bash.ts";
 import { createEditToolDefinition } from "../src/core/tools/edit.ts";
 import {
+	applyEditsToFileContent,
 	applyEditsToNormalizedContent,
 	applyReplacementsToOriginal,
 	computeEditsDiff,
@@ -2025,6 +2026,23 @@ describe("edit tool CRLF handling", () => {
 		const written = applyReplacementsToOriginal("a\rb\nc", [{ matchIndex: 2, matchLength: 1, newText: "\r" }]);
 
 		expect(normalizeToLF(written)).toBe("a\n\n\nc");
+	});
+
+	it("should compute the same text the tool writes, without writing", async () => {
+		const original = "\uFEFFa\r\nb \u2014 c  \r\nd\r\n";
+		const edits = [{ oldText: "b - c\nd", newText: "B\nD" }];
+		const testFile = join(testDir, "computed.txt");
+		writeFileSync(testFile, original);
+
+		const computed = applyEditsToFileContent(original, edits, testFile).fileContent;
+		expect(readFileSync(testFile, "utf-8")).toBe(original);
+		await editTool.execute("test-computed", { path: testFile, edits });
+
+		expect(readFileSync(testFile, "utf-8")).toBe(computed);
+		expect(computed).toBe("\uFEFFa\r\nB\r\nD\r\n");
+		expect(() => applyEditsToFileContent(original, [{ oldText: "missing", newText: "x" }], testFile)).toThrow(
+			/Could not find/,
+		);
 	});
 
 	it("should write content that normalizes to the diffed content for random mixed line endings", () => {
