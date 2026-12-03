@@ -33,7 +33,7 @@ import {
 	type SessionProjection,
 	sessionEntryToContextMessages,
 } from "../session-manager.ts";
-import { combineUsage } from "../usage-totals.ts";
+import { combineUsage, getSummaryUsage, type SummaryUsage } from "../usage-totals.ts";
 import {
 	computeFileLists,
 	createFileOps,
@@ -107,8 +107,8 @@ export interface CompactionResult<T = unknown> {
 	firstKeptEntryId: string;
 	tokensBefore: number;
 	estimatedTokensAfter?: number;
-	/** Usage from the LLM call(s) that generated this summary, if available */
 	usage?: Usage;
+	usageDetails?: SummaryUsage[];
 	/** Extension-specific data (e.g., ArtifactIndex, version markers for structured compaction) */
 	details?: T;
 }
@@ -540,7 +540,7 @@ Use this EXACT format:
 Keep each section concise. Preserve exact file paths, function names, and error messages.`;
 
 const UPDATE_SUMMARIZATION_INSTRUCTIONS = `Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
+- PRESERVE existing information unless superseded by a later explicit user correction
 - ADD new progress, decisions, and context from the new messages
 - UPDATE the Progress section: move items from "In Progress" to "Done" when completed
 - UPDATE "Next Steps" based on what was accomplished
@@ -711,8 +711,7 @@ export async function generateSummaryWithUsage(
 	retry?: RetryPolicy,
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
-): Promise<{ text: string; usage: Usage }> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
+): Promise<{ text: string; usage: Usage; usageDetails: SummaryUsage[] }> {
 	let basePrompt = previousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (customInstructions) {
 		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
@@ -751,7 +750,7 @@ export async function generateSummaryWithUsage(
 
 	const textContent = contentText(response.content);
 
-	return { text: textContent, usage: response.usage };
+	return { text: textContent, usage: response.usage, usageDetails: [getSummaryUsage(response)] };
 }
 
 // ============================================================================
@@ -975,9 +974,9 @@ export async function compact(
 		fileOps,
 	} = preparation;
 
-	// Generate summaries and merge into one
 	let summary: string;
 	let summaryUsage: Usage;
+	const usageDetails: SummaryUsage[] = [];
 
 	if (isSplitTurn && turnPrefixMessages.length > 0) {
 		let historyText = previousSummary ?? "No prior history.";
@@ -1001,6 +1000,7 @@ export async function compact(
 			);
 			historyText = historyResult.text;
 			historyUsage = historyResult.usage;
+			usageDetails.push(...historyResult.usageDetails);
 		}
 		const turnPrefixResult = await generateTurnPrefixSummary(
 			turnPrefixMessages,
@@ -1016,11 +1016,10 @@ export async function compact(
 			sessionId,
 			customInstructions,
 		);
-		// Merge into single summary
+		usageDetails.push(...turnPrefixResult.usageDetails);
 		summary = `${historyText}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult.text}`;
 		summaryUsage = historyUsage ? combineUsage(historyUsage, turnPrefixResult.usage) : turnPrefixResult.usage;
 	} else {
-		// Just generate history summary
 		const result = await generateSummaryWithUsage(
 			messagesToSummarize,
 			model,
@@ -1039,6 +1038,7 @@ export async function compact(
 		);
 		summary = result.text;
 		summaryUsage = result.usage;
+		usageDetails.push(...result.usageDetails);
 	}
 
 	// Compute file lists and append to summary
@@ -1054,6 +1054,7 @@ export async function compact(
 		firstKeptEntryId,
 		tokensBefore,
 		usage: summaryUsage,
+		usageDetails,
 		details: { readFiles, modifiedFiles } as CompactionDetails,
 	};
 }
@@ -1074,7 +1075,7 @@ async function generateTurnPrefixSummary(
 	callbacks?: RetryCallbacks,
 	sessionId?: string,
 	customInstructions?: string,
-): Promise<{ text: string; usage: Usage }> {
+): Promise<{ text: string; usage: Usage; usageDetails: SummaryUsage[] }> {
 	const llmMessages = convertToLlm(messages);
 	const conversationText = serializeConversation(llmMessages);
 	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
@@ -1102,5 +1103,6 @@ async function generateTurnPrefixSummary(
 	return {
 		text: contentText(response.content),
 		usage: response.usage,
+		usageDetails: [getSummaryUsage(response)],
 	};
 }

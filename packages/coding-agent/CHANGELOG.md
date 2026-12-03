@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- Built-in summaries retain user corrections, bounded tool-result excerpts, recovery references for saved sessions, and per-call usage. Summary requests run provider hooks.
+
 ## [1.8.0] - 2026-12-03
 
 ### New Features

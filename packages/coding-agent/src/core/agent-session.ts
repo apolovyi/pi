@@ -150,7 +150,7 @@ import {
 import { type BashOperations, createLocalBashOperations } from "./tools/bash.ts";
 import { createAllToolDefinitions } from "./tools/index.ts";
 import { createToolDefinitionFromAgentTool } from "./tools/tool-definition-wrapper.ts";
-import { addUsageToTotals, combineUsage, createUsageTotals } from "./usage-totals.ts";
+import { addUsageToTotals, combineUsage, createUsageTotals, type SummaryUsage } from "./usage-totals.ts";
 import {
 	findLatestResponse,
 	getBranchSelection,
@@ -1061,6 +1061,7 @@ export class AgentSession {
 						draft.details,
 						true,
 						draft.usage,
+						draft.usageDetails,
 					);
 					break;
 				}
@@ -2946,8 +2947,9 @@ export class AgentSession {
 		reason: "manual" | "threshold" | "overflow",
 	): Promise<CompactionResult> {
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
+		const recoveryReference = this._summaryRecoveryReference();
 		const request = await this._getSummarizationRequestAuth(model, signal);
-		return compact(
+		const result = await compact(
 			preparation,
 			request.model,
 			request.apiKey,
@@ -2961,6 +2963,17 @@ export class AgentSession {
 			this._summarizationRetryCallbacks({ source: "compaction", reason }),
 			undefined, // sessionId
 		);
+		result.summary += recoveryReference;
+		return result;
+	}
+
+	private _summaryRecoveryReference(): string {
+		const sessionFile = this.sessionFile;
+		if (!sessionFile) {
+			return "\n\n<session-recovery>\nNonpersistent session: omitted tool output has no durable recovery source.\n</session-recovery>";
+		}
+		const reference = JSON.stringify({ sessionFile, leafId: this.sessionManager.getLeafId() });
+		return `\n\n<session-recovery>\n${reference}\nFull history remains in this session JSONL. Follow parentId ancestry from leafId; match toolCallId for omitted tool output and apply context_edit entries when reconstructing edited context.\n</session-recovery>`;
 	}
 
 	private _clearManualCompactionState(): void {
@@ -3037,17 +3050,17 @@ export class AgentSession {
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
+			let usageDetails: SummaryUsage[] | undefined;
 			let details: unknown;
 
 			if (extensionCompaction) {
-				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
+				usageDetails = extensionCompaction.usageDetails;
 				details = extensionCompaction.details;
 			} else {
-				// Shared default summary generator, also used by automatic compaction.
 				const result = await this._runDefaultCompaction(
 					preparation,
 					model,
@@ -3059,6 +3072,7 @@ export class AgentSession {
 				firstKeptEntryId = result.firstKeptEntryId;
 				tokensBefore = result.tokensBefore;
 				usage = result.usage;
+				usageDetails = result.usageDetails;
 				details = result.details;
 			}
 
@@ -3066,7 +3080,15 @@ export class AgentSession {
 				throw new Error("Compaction cancelled");
 			}
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				usageDetails,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -3092,6 +3114,7 @@ export class AgentSession {
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
+				usageDetails,
 				details,
 			};
 			// compaction_end listeners may submit queued prompts, so expose idle state before notifying them.
@@ -3366,17 +3389,17 @@ export class AgentSession {
 			let firstKeptEntryId: string;
 			let tokensBefore: number;
 			let usage: Usage | undefined;
+			let usageDetails: SummaryUsage[] | undefined;
 			let details: unknown;
 
 			if (extensionCompaction) {
-				// Extension provided compaction content
 				summary = extensionCompaction.summary;
 				firstKeptEntryId = extensionCompaction.firstKeptEntryId;
 				tokensBefore = extensionCompaction.tokensBefore;
 				usage = extensionCompaction.usage;
+				usageDetails = extensionCompaction.usageDetails;
 				details = extensionCompaction.details;
 			} else {
-				// Shared default summary generator, also used by manual compaction.
 				const compactResult = await this._runDefaultCompaction(
 					preparation,
 					model,
@@ -3388,11 +3411,20 @@ export class AgentSession {
 				firstKeptEntryId = compactResult.firstKeptEntryId;
 				tokensBefore = compactResult.tokensBefore;
 				usage = compactResult.usage;
+				usageDetails = compactResult.usageDetails;
 				details = compactResult.details;
 			}
 			abortController.signal.throwIfAborted();
 
-			this.sessionManager.appendCompaction(summary, firstKeptEntryId, tokensBefore, details, fromExtension, usage);
+			this.sessionManager.appendCompaction(
+				summary,
+				firstKeptEntryId,
+				tokensBefore,
+				details,
+				fromExtension,
+				usage,
+				usageDetails,
+			);
 			const newEntries = this.sessionManager.getEntries();
 			this._refreshFinalizedContext();
 			const estimatedTokensAfter = estimateMessagesTokens(this.sessionManager.buildSessionProjection().messages);
@@ -3418,6 +3450,7 @@ export class AgentSession {
 				tokensBefore,
 				estimatedTokensAfter,
 				usage,
+				usageDetails,
 				details,
 			};
 			this._emit({ type: "compaction_end", reason, result, aborted: false, willRetry });
@@ -4248,7 +4281,7 @@ export class AgentSession {
 		this._branchSummaryAbortController = abortController;
 
 		try {
-			let extensionSummary: { summary: string; details?: unknown; usage?: Usage } | undefined;
+			let extensionSummary: SessionBeforeTreeResult["summary"];
 			let fromExtension = false;
 
 			// Emit session_before_tree event
@@ -4284,9 +4317,11 @@ export class AgentSession {
 			let summaryText: string | undefined;
 			let summaryDetails: unknown;
 			let summaryUsage: Usage | undefined;
+			let summaryUsageDetails: SummaryUsage[] | undefined;
 			if (options.summarize && entriesToSummarize.length > 0 && !extensionSummary) {
 				const signal = abortController.signal;
 				const branchSummarySettings = this.settingsManager.getBranchSummarySettings();
+				const recoveryReference = this._summaryRecoveryReference();
 				const result = await generateBranchSummary(entriesToSummarize, {
 					...(await this._getSummarizationRequestAuth(this.model!, signal)),
 					signal,
@@ -4303,8 +4338,9 @@ export class AgentSession {
 				if (result.error) {
 					throw new Error(result.error);
 				}
-				summaryText = result.summary;
+				summaryText = result.summary ? result.summary + recoveryReference : result.summary;
 				summaryUsage = result.usage;
+				summaryUsageDetails = result.usageDetails;
 				summaryDetails = {
 					readFiles: result.readFiles || [],
 					modifiedFiles: result.modifiedFiles || [],
@@ -4313,6 +4349,7 @@ export class AgentSession {
 				summaryText = extensionSummary.summary;
 				summaryDetails = extensionSummary.details;
 				summaryUsage = extensionSummary.usage;
+				summaryUsageDetails = extensionSummary.usageDetails;
 			}
 
 			// Switch leaf (with or without summary)
@@ -4326,6 +4363,7 @@ export class AgentSession {
 					summaryDetails,
 					fromExtension,
 					summaryUsage,
+					summaryUsageDetails,
 				);
 				summaryEntry = this.sessionManager.getEntry(summaryId) as BranchSummaryEntry;
 
